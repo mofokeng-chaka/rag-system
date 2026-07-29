@@ -1,0 +1,157 @@
+{
+  "Comment": "Query Processing Workflow - Analyzes query complexity, expands/decomposes, searches, and reranks",
+  "StartAt": "AnalyzeQueryComplexity",
+  "States": {
+    "AnalyzeQueryComplexity": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${QueryProcessorArn}",
+        "Payload": {
+          "action": "analyze",
+          "query.$": "$.query"
+        }
+      },
+      "ResultPath": "$.complexity",
+      "ResultSelector": {
+        "isComplex.$": "$.Payload.body.isComplex",
+        "reasoning.$": "$.Payload.body.reasoning"
+      },
+      "Next": "ComplexityChoice",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ]
+    },
+    "ComplexityChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.complexity.isComplex",
+          "BooleanEquals": true,
+          "Next": "DecomposeQuery"
+        }
+      ],
+      "Default": "ExpandQuery"
+    },
+    "DecomposeQuery": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${QueryProcessorArn}",
+        "Payload": {
+          "action": "decompose",
+          "query.$": "$.query"
+        }
+      },
+      "ResultPath": "$.decomposition",
+      "ResultSelector": {
+        "sub_queries.$": "$.Payload.body.sub_queries",
+        "reasoning.$": "$.Payload.body.reasoning"
+      },
+      "Next": "ProcessSubQueries"
+    },
+    "ProcessSubQueries": {
+      "Type": "Map",
+      "ItemsPath": "$.decomposition.sub_queries",
+      "Parameters": {
+        "subQuery.$": "$$.Map.Item.Value",
+        "index.$": "$$.Map.Item.Index"
+      },
+      "MaxConcurrency": 3,
+      "Iterator": {
+        "StartAt": "SearchWithSubQuery",
+        "States": {
+          "SearchWithSubQuery": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${SearchFunctionArn}",
+              "Payload": {
+                "query.$": "$.subQuery",
+                "search_type": "hybrid",
+                "top_k": 5,
+                "rerank": false
+              }
+            },
+            "ResultSelector": {
+              "results.$": "$.Payload.body.results"
+            },
+            "End": true
+          }
+        }
+      },
+      "ResultPath": "$.subQueryResults",
+      "Next": "AggregateResults"
+    },
+    "AggregateResults": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${QueryProcessorArn}",
+        "Payload": {
+          "action": "aggregate",
+          "query.$": "$.query",
+          "subQueryResults.$": "$.subQueryResults",
+          "decomposition.$": "$.decomposition"
+        }
+      },
+      "ResultPath": "$.aggregatedResults",
+      "ResultSelector": {
+        "results.$": "$.Payload.body.results",
+        "total_unique_chunks.$": "$.Payload.body.total_unique_chunks"
+      },
+      "Next": "FinalRerank"
+    },
+    "FinalRerank": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${SearchFunctionArn}",
+        "Payload": {
+          "query.$": "$.query",
+          "search_type": "hybrid",
+          "top_k": 5,
+          "rerank": true
+        }
+      },
+      "ResultPath": "$.finalResults",
+      "End": true
+    },
+    "ExpandQuery": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${QueryProcessorArn}",
+        "Payload": {
+          "action": "expand",
+          "query.$": "$.query"
+        }
+      },
+      "ResultPath": "$.expandedQueries",
+      "ResultSelector": {
+        "queries.$": "$.Payload.body.expanded_queries"
+      },
+      "Next": "SearchWithExpandedQueries"
+    },
+    "SearchWithExpandedQueries": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${SearchFunctionArn}",
+        "Payload": {
+          "queries.$": "$.expandedQueries.queries",
+          "search_type": "hybrid",
+          "top_k": 10,
+          "rerank": true
+        }
+      },
+      "ResultPath": "$.searchResults",
+      "End": true
+    }
+  }
+}

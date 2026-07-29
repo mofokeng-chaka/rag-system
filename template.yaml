@@ -1,0 +1,361 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Multi-Phase RAG System - Document processing, embeddings, vector search,
+  hybrid search, query processing, and API integration.
+
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 512
+    Runtime: python3.12
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rag-system
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+Resources:
+  # ============ S3 Buckets ============
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn:
+      - DocumentProcessorS3Permission
+    Properties:
+      BucketName: !Sub "${ProjectName}-documents-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt DocumentProcessorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  ChunksBucket:
+    Type: AWS::S3::Bucket
+    DependsOn:
+      - EmbeddingGeneratorS3Permission
+    Properties:
+      BucketName: !Sub "${ProjectName}-chunks-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt EmbeddingGeneratorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: chunks/
+
+  # ============ IAM Roles ============
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${ProjectName}-documents-${AWS::AccountId}"
+                  - !Sub "arn:aws:s3:::${ProjectName}-documents-${AWS::AccountId}/*"
+                  - !Sub "arn:aws:s3:::${ProjectName}-chunks-${AWS::AccountId}"
+                  - !Sub "arn:aws:s3:::${ProjectName}-chunks-${AWS::AccountId}/*"
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+        - PolicyName: OpenSearchServerlessAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !Sub "arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*"
+        - PolicyName: StepFunctionsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                  - states:DescribeExecution
+                Resource: !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${ProjectName}-query-workflow"
+        - PolicyName: LambdaInvokeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-*"
+
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-stepfunctions-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-*"
+
+  # ============ OpenSearch Serverless ============
+  OpenSearchEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub "${ProjectName}-enc"
+      Type: encryption
+      Policy: !Sub >-
+        {"Rules":[{"ResourceType":"collection","Resource":["collection/${ProjectName}-vectors"]}],"AWSOwnedKey":true}
+
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub "${ProjectName}-net"
+      Type: network
+      Policy: !Sub >-
+        [{"Rules":[{"ResourceType":"collection","Resource":["collection/${ProjectName}-vectors"]},{"ResourceType":"dashboard","Resource":["collection/${ProjectName}-vectors"]}],"AllowFromPublic":true}]
+
+  OpenSearchDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    DependsOn: LambdaExecutionRole
+    Properties:
+      Name: !Sub "${ProjectName}-access"
+      Type: data
+      Policy: !Sub >-
+        [{"Rules":[{"ResourceType":"index","Resource":["index/${ProjectName}-vectors/*"],"Permission":["aoss:*"]},{"ResourceType":"collection","Resource":["collection/${ProjectName}-vectors"],"Permission":["aoss:*"]}],"Principal":["arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-lambda-role","arn:aws:sts::${AWS::AccountId}:assumed-role/Admin-Access/*"]}]
+
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OpenSearchEncryptionPolicy
+      - OpenSearchNetworkPolicy
+      - OpenSearchDataAccessPolicy
+    Properties:
+      Name: !Sub "${ProjectName}-vectors"
+      Type: VECTORSEARCH
+      Description: Vector store for RAG system document embeddings
+
+  # ============ Shared Dependencies Layer ============
+  SharedDependenciesLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${ProjectName}-dependencies"
+      ContentUri: src/shared_layer/
+      CompatibleRuntimes:
+        - python3.12
+    Metadata:
+      BuildMethod: python3.12
+
+  # ============ Lambda Functions ============
+  # Phase 1: Document Processor
+  DocumentProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-document-processor"
+      CodeUri: src/document_processor/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Layers:
+        - !Ref SharedDependenciesLayer
+      Environment:
+        Variables:
+          DOCUMENTS_BUCKET: !Sub "${ProjectName}-documents-${AWS::AccountId}"
+          CHUNKS_BUCKET: !Sub "${ProjectName}-chunks-${AWS::AccountId}"
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          REGION: !Ref AWS::Region
+
+  # Permission for S3 to invoke document processor
+  DocumentProcessorS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DocumentProcessorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${ProjectName}-documents-${AWS::AccountId}"
+
+  # Phase 2: Embedding Generator
+  EmbeddingGeneratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-embedding-generator"
+      CodeUri: src/embedding_generator/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 900
+      MemorySize: 1024
+      Layers:
+        - !Ref SharedDependenciesLayer
+      Environment:
+        Variables:
+          DOCUMENTS_BUCKET: !Sub "${ProjectName}-documents-${AWS::AccountId}"
+          CHUNKS_BUCKET: !Sub "${ProjectName}-chunks-${AWS::AccountId}"
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          REGION: !Ref AWS::Region
+
+  # Permission for S3 to invoke embedding generator
+  EmbeddingGeneratorS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EmbeddingGeneratorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${ProjectName}-chunks-${AWS::AccountId}"
+
+  # Phase 3 & 4: Search (Vector + Hybrid + Reranking)
+  SearchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-search"
+      CodeUri: src/search/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      Layers:
+        - !Ref SharedDependenciesLayer
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchCollection.CollectionEndpoint
+          REGION: !Ref AWS::Region
+
+  # Phase 5: Query Processor
+  QueryProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-query-processor"
+      CodeUri: src/query_processor/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 120
+      Layers:
+        - !Ref SharedDependenciesLayer
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+
+  # Phase 6: API Handler
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-api"
+      CodeUri: src/api/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      Layers:
+        - !Ref SharedDependenciesLayer
+      Environment:
+        Variables:
+          DOCUMENTS_BUCKET: !Sub "${ProjectName}-documents-${AWS::AccountId}"
+          REGION: !Ref AWS::Region
+          STATE_MACHINE_ARN: !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${ProjectName}-query-workflow"
+      Events:
+        SearchApi:
+          Type: Api
+          Properties:
+            Path: /search
+            Method: post
+            RestApiId: !Ref RagApi
+        HealthApi:
+          Type: Api
+          Properties:
+            Path: /health
+            Method: get
+            RestApiId: !Ref RagApi
+        IngestApi:
+          Type: Api
+          Properties:
+            Path: /ingest
+            Method: post
+            RestApiId: !Ref RagApi
+
+  # ============ API Gateway ============
+  RagApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "${ProjectName}-api"
+      StageName: !Ref Environment
+      Cors:
+        AllowOrigin: "'*'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowMethods: "'GET,POST,OPTIONS'"
+
+  # ============ Step Functions ============
+  QueryProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${ProjectName}-query-workflow"
+      Role: !GetAtt StepFunctionsRole.Arn
+      DefinitionUri: src/query_processor/state_machine.asl.json
+      DefinitionSubstitutions:
+        QueryProcessorArn: !GetAtt QueryProcessorFunction.Arn
+        SearchFunctionArn: !GetAtt SearchFunction.Arn
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${RagApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+  DocumentsBucketName:
+    Description: S3 bucket for uploading documents
+    Value: !Ref DocumentsBucket
+  ChunksBucketName:
+    Description: S3 bucket for processed chunks
+    Value: !Ref ChunksBucket
+  OpenSearchEndpoint:
+    Description: OpenSearch Serverless collection endpoint
+    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
+  StateMachineArn:
+    Description: Query processing state machine ARN
+    Value: !Ref QueryProcessingStateMachine
