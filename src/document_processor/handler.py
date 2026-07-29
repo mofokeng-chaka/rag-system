@@ -193,18 +193,27 @@ def semantic_chunking(text, bedrock_client):
     for segment_idx, segment in enumerate(segments):
         try:
             response = bedrock_client.invoke_model(
-                modelId="amazon.titan-text-express-v1",
+                modelId="amazon.nova-lite-v1:0",
                 contentType="application/json",
                 accept="application/json",
                 body=json.dumps({
-                    "inputText": (
-                        "Split the following text into coherent semantic chunks. "
-                        "Each chunk should contain a complete thought or topic. "
-                        "Return the chunks separated by '|||CHUNK_BOUNDARY|||'.\n\n"
-                        f"{segment}"
-                    ),
-                    "textGenerationConfig": {
-                        "maxTokenCount": 4096,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "text": (
+                                        "Split the following text into coherent semantic chunks. "
+                                        "Each chunk should contain a complete thought or topic. "
+                                        "Return the chunks separated by '|||CHUNK_BOUNDARY|||'.\n\n"
+                                        f"{segment}"
+                                    )
+                                }
+                            ]
+                        }
+                    ],
+                    "inferenceConfig": {
+                        "maxNewTokens": 4096,
                         "temperature": 0,
                         "topP": 0.9
                     }
@@ -212,7 +221,7 @@ def semantic_chunking(text, bedrock_client):
             )
 
             result = json.loads(response['body'].read())
-            output_text = result.get('results', [{}])[0].get('outputText', segment)
+            output_text = result.get('output', {}).get('message', {}).get('content', [{}])[0].get('text', segment)
 
             # Parse chunk boundaries from the model output
             raw_chunks = output_text.split('|||CHUNK_BOUNDARY|||')
